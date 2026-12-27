@@ -2,7 +2,7 @@
 // Program to pull the information out of various types of EXIF digital
 // camera files and show it in a reasonably consistent way
 //
-// Version 3.3
+// Version 3.3.1 (iMiKED)
 //
 // Compiling under Windows:
 //   Make sure you have Microsoft's compiler on the path, then run make.bat
@@ -13,17 +13,15 @@
 //--------------------------------------------------------------------------
 #ifdef _WIN32
     #include <io.h>
+    #include <windows.h>
 #endif
 
 #include "jhead.h"
 
 #include <sys/stat.h>
 
-#define JHEAD_VERSION "3.3"
+#define JHEAD_VERSION "3.3.1 (iMiKED)"
 
-// This #define turns on features that are too very specific to
-// how I organize my photos.  Best to ignore everything inside #ifdef MATTHIAS
-#define MATTHIAS
 
 
 // Bitmasks for DoModify:
@@ -62,6 +60,17 @@ static int CreateExifSection = FALSE;
 static int TrimExifTrailingZeroes = FALSE;
 static char * ApplyCommand = NULL;  // Apply this command to all images.
 static char * FilterModel = NULL;
+static int FilterQuality = -1;
+static int ProcessOnly = -1;
+static int PortraitOnly = 0;
+static int RenameAssociatedFiles = FALSE;
+static int DeleteUnknown = FALSE;
+static char * TransferFrom = NULL;
+static char * CommentSaveName = NULL;
+static int EditComment = FALSE;
+static char *AddTag = NULL;
+static char *RemoveTag = NULL;
+static int AutoResize = FALSE;
 static int    ExifOnly    = FALSE;  // Only do images with exif header
 static time_t ExifTimeAdjust = 0;   // Timezone adjust
 static time_t ExifTimeSet = 0;      // Set exif time to a value.
@@ -119,129 +128,80 @@ void ErrNonfatal(const char * msg, int a1, int a2)
 }
 
 //--------------------------------------------------------------------------
-// Escape an argument such that it is interpreted literally by the shell
-// (returns the number of written characters)
-//--------------------------------------------------------------------------
-static int shellescape(char* to, const char* from)
+// Reserve a unique scratch file next to the input for -ce and -cmd.
+static void ScratchFile(const char *name, char *path)
 {
-    int i, j;
-    i = j = 0;
-
-    // Enclosing characters in double quotes preserves the literal value of
-    // all characters within the quotes, with the exception of $, `, and \.
-    to[j++] = '"';
-    while(from[i])
-    {
+    const char *slash = strrchr(name, SLASH);
+    size_t prefix = slash ? (size_t)(slash-name+1) : 0;
+    if (prefix + 16 >= PATH_MAX) ErrFatal("Temporary path too long");
+    memcpy(path, name, prefix);
 #ifdef _WIN32
-        // Under WIN32, there isn't really anything dangerous you can do with
-        // escape characters, plus windows users aren't as security paranoid.
-        // Hence, no need to do fancy escaping.
-        to[j++] = from[i++];
+    char dir[PATH_MAX+1];
+    path[prefix] = 0;
+    strcpy(dir, prefix ? path : ".");
+    if (!GetTempFileNameA(dir, "jhd", 0, path)) ErrFatal("Cannot create temporary file");
 #else
-        switch(from[i]) {
-            case '"':
-            case '$':
-            case '`':
-            case '\\':
-                to[j++] = '\\';
-                // Fallthru...
-            default:
-                to[j++] = from[i++];
-        }
-#endif
-        if (j >= PATH_MAX) ErrFatal("max path exceeded");
-    }
-    to[j++] = '"';
-    return j;
-}
-
-
-//--------------------------------------------------------------------------
-// Apply the specified command to the JPEG file.
-//--------------------------------------------------------------------------
-static void DoCommand(const char * FileName, int ShowIt)
-{
-    int a,e;
-    char ExecString[PATH_MAX*3];
-    char TempName[PATH_MAX+10];
-    int TempUsed = FALSE;
-
-    e = 0;
-
-    // Generate an unused temporary file name in the destination directory
-    // (a is the number of characters to copy from FileName)
-    a = strlen(FileName)-1;
-    while(a > 0 && FileName[a-1] != SLASH) a--;
-    memcpy(TempName, FileName, a);
-    strcpy(TempName+a, "XXXXXX");
-
-#ifdef _WIN32
-    mktemp(TempName);
-#else
-    int fd = mkstemp(TempName);
-    if (fd == -1) ErrFatal("Cannot find available temporary file name");
+    strcpy(path+prefix, ".jhead-XXXXXX");
+    int fd = mkstemp(path);
+    if (fd == -1) ErrFatal("Cannot create temporary file");
     close(fd);
 #endif
+}
 
-    // Build the exec string.  &i and &o in the exec string get replaced by input and output files.
-    for (a=0;;a++){
-        if (ApplyCommand[a] == '&'){
-            if (ApplyCommand[a+1] == 'i' || ApplyCommand[a+1] == 'o'){
-                if (e > PATH_MAX * 2) ErrFatal("Specified command line too long");
-            }
-
-            if (ApplyCommand[a+1] == 'i'){
-                // Input file.
-                e += shellescape(ExecString+e, FileName);
-                a += 1;
-                continue;
-            }
-            if (ApplyCommand[a+1] == 'o'){
-                // Needs an output file distinct from the input file.
-                e += shellescape(ExecString+e, TempName);
-                a += 1;
-                TempUsed = TRUE;
-                continue;
-            }
-        }
-        ExecString[e++] = ApplyCommand[a];
-        if (ApplyCommand[a] == 0) break;
+static void AppendPath(char *cmd, size_t capacity, size_t *len, const char *path)
+{
+    if (*len + 2*strlen(path) + 3 > capacity) ErrFatal("Command line too long");
+    cmd[(*len)++] = '"';
+    for (; *path; path++){
+#ifdef _WIN32
+        if (strchr("\"%!\r\n", *path)) ErrFatal("Unsafe character in command path");
+#else
+        if (strchr("\"$\x60\\", *path)) cmd[(*len)++] = '\\';
+#endif
+        cmd[(*len)++] = *path;
     }
+    cmd[(*len)++] = '"';
+    cmd[*len] = 0;
+}
 
-    if (ShowIt) printf("Cmd:%s\n",ExecString);
-
-    errno = 0;
-    a = system(ExecString);
-
-    if (a || errno){
-        // A command can however fail without errno getting set or system returning an error.
-        if (errno) perror("system");
+// Only the command template comes from the user. Quote each file substitution.
+// Leave &o in a scratch file until its image data has been read successfully.
+static void DoCommand(const char * FileName, int ShowIt, char *Output)
+{
+    const char *p;
+    char cmd[PATH_MAX*4+256];
+    size_t len = 0;
+    for (p=ApplyCommand; *p; p++){
+        if (*p == '&' && (p[1] == 'i' || p[1] == 'o')){
+            p++;
+            if (*p == 'o' && !*Output) ScratchFile(FileName, Output);
+            AppendPath(cmd, sizeof(cmd), &len, *p == 'o' ? Output : FileName);
+        }else{
+            if (len+1 >= sizeof(cmd)) ErrFatal("Command line too long");
+            cmd[len++] = *p;
+        }
+    }
+    cmd[len] = 0;
+    if (ShowIt) printf("Cmd:%s\n",cmd);
+    fflush(stdout);
+    if (system(cmd) != 0){
+        if (*Output) unlink(Output);
         ErrFatal("Problem executing specified command");
     }
+}
 
-    if (TempUsed){
-        // Don't delete original file until we know a new one was created by the command.
-        struct stat dummy;
-        if (stat(TempName, &dummy) == 0){
-            struct stat buf;
-            int stat_result = stat(FileName, &buf);
-
-            unlink(FileName);
-            rename(TempName, FileName);
-            if (stat_result == 0){
-                // set Unix access rights and time to new file
-                struct utimbuf mtime;
-                chmod(FileName, buf.st_mode);
-
-                mtime.actime = buf.st_atime;
-                mtime.modtime = buf.st_mtime;
-
-                utime(FileName, &mtime);
-            }
-        }else{
-            ErrFatal("specified command did not produce expected output file");
-        }
+// Read only JPEG image data, keeping the metadata already in memory.
+static int ReadJpegImage(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        perror(path);
+        DiscardJpegData();
+        return FALSE;
     }
+    int ok = ReadJpegFile(file, READ_IMAGE);
+    fclose(file);
+    return ok;
 }
 
 //--------------------------------------------------------------------------
@@ -249,6 +209,13 @@ static void DoCommand(const char * FileName, int ShowIt)
 //--------------------------------------------------------------------------
 static int CheckFileSkip(void)
 {
+    if (FilterQuality >= 0 && (ImageInfo.ImgTypeLoaded != IMG_TYPE_JPEG ||
+                               ImageInfo.JpgQualityGuess < FilterQuality)) return TRUE;
+    if (ProcessOnly >= 0 && (ImageInfo.ImgTypeLoaded != IMG_TYPE_JPEG ||
+                             ImageInfo.Process != M_SOF0 + ProcessOnly)) return TRUE;
+    if (PortraitOnly == 1 && ImageInfo.Width > ImageInfo.Height) return TRUE;
+    if (PortraitOnly == -1 && ImageInfo.Width < ImageInfo.Height) return TRUE;
+
     if (FilterModel){
         // Filtering processing by camera model.
         // This feature is useful when pictures from multiple cameras are collated,
@@ -278,28 +245,118 @@ static void RelativeName(char * OutFileName, const char * NamePattern, const cha
     // If the filename contains substring "&i", then substitute the
     // filename for that.  This gives flexibility in terms of processing
     // multiple files at a time.
-    char * Subst;
-    Subst = strstr(NamePattern, "&i");
-    if (Subst > NamePattern+PATH_MAX-10){
-        ErrFatal("Bad file name pattern");
-    }
-
-    if (Subst){
-        strncpy(OutFileName, NamePattern, Subst-NamePattern);
-        OutFileName[Subst-NamePattern] = 0;
-        strncat(OutFileName, OrigName, PATH_MAX-1-strlen(OutFileName));
-        strncat(OutFileName, Subst+2, PATH_MAX-1-strlen(OutFileName));
+    const char *subst = strstr(NamePattern, "&i");
+    int written;
+    if (subst){
+        if (subst-NamePattern >= PATH_MAX) ErrFatal("File name pattern too long");
+        written = snprintf(OutFileName, PATH_MAX+1, "%.*s%s%s",
+                           (int)(subst-NamePattern), NamePattern, OrigName, subst+2);
     }else{
-        strncpy(OutFileName, NamePattern, PATH_MAX);
+        written = snprintf(OutFileName, PATH_MAX+1, "%s", NamePattern);
     }
+    if (written < 0 || written >= PATH_MAX) ErrFatal("File name too long");
 }
 
+//--------------------------------------------------------------------------
+// Read text into a MAX_COMMENT_SIZE+1 byte buffer, including termination.
+static int ReadComment(const char *path, char *text)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return FALSE;
+    size_t size = fread(text, 1, MAX_COMMENT_SIZE+1, file);
+    int ok = !ferror(file) && size <= MAX_COMMENT_SIZE && !memchr(text, 0, size);
+    fclose(file);
+    if (ok) text[size] = 0;
+    return ok;
+}
 
+static void SaveComment(const char *path, const ImgSect_t *section)
+{
+    size_t size = section ? section->Size-2 : 0;
+    FILE *file = fopen(path, "wb");
+    if (!file) ErrFatal("Cannot open comment file for writing");
+    size_t written = size ? fwrite(section->Data+2, 1, size, file) : 0;
+    if (fclose(file) != 0 || written != size) ErrFatal("Cannot write comment file");
+}
+
+// Modify key=value lines without discarding unrelated text.
+static void EditTags(char *text, const ImgSect_t *section)
+{
+    size_t used = 0;
+    const char *p = section ? (const char *)section->Data+2 : "";
+    const char *end = p + (section ? section->Size-2 : 0);
+    size_t key = AddTag ? strcspn(AddTag, "= ") : 0;
+    if ((AddTag && (!key || strpbrk(AddTag, "\r\n"))) || (RemoveTag && !*RemoveTag))
+        ErrFatal("Invalid comment tag");
+    while (p < end){
+        const char *line = p;
+        while (p < end && *p != '\n' && *p != '\r') p++;
+        size_t len = p-line;
+        size_t name = 0;
+        while (name < len && line[name] != ' ' && line[name] != '=') name++;
+        while (p < end && (*p == '\n' || *p == '\r')) p++;
+        if ((RemoveTag && name == strlen(RemoveTag) && !memcmp(RemoveTag, line, name)) ||
+            (AddTag && name == key && !memcmp(AddTag, line, name))) continue;
+        memcpy(text+used, line, p-line);
+        used += p-line;
+    }
+    if (AddTag){
+        if (used+strlen(AddTag)+2 > MAX_COMMENT_SIZE) ErrFatal("Comment too long");
+        if (used && text[used-1] != '\n') text[used++] = '\n';
+        memcpy(text+used, AddTag, strlen(AddTag));
+        used += strlen(AddTag);
+        text[used++] = '\n';
+    }
+    text[used] = 0;
+}
+
+static int UpdateComment(const char *FileName)
+{
+    char text[MAX_COMMENT_SIZE+1], path[PATH_MAX+1];
+    ImgSect_t *section = ImageInfo.ImgTypeLoaded == IMG_TYPE_JPEG ? FindJpegSection(M_COM) : NULL;
+    if (CommentInsertfileName){
+        RelativeName(path, CommentInsertfileName, FileName);
+        if (!ReadComment(path, text)) ErrFatal("Cannot read comment as text (maximum 16000 bytes)");
+    }else if (CommentInsertLiteral){
+        if (strlen(CommentInsertLiteral) > MAX_COMMENT_SIZE) ErrFatal("Comment too long");
+        strcpy(text, CommentInsertLiteral);
+    }else{
+        if (section && (section->Size-2 > MAX_COMMENT_SIZE ||
+                        memchr(section->Data+2, 0, section->Size-2)))
+            ErrFatal("Cannot edit a binary or oversized comment");
+        if (EditComment){
+            const char *editor = getenv("EDITOR");
+            char command[PATH_MAX*4+32];
+#ifdef _WIN32
+            if (!editor || !*editor) editor = "notepad";
+#else
+            if (!editor || !*editor) editor = "vi";
+#endif
+            if (strlen(editor) > PATH_MAX) ErrFatal("EDITOR too long");
+            ScratchFile(FileName, path);
+            SaveComment(path, section);
+            snprintf(command, sizeof(command), "%s ", editor);
+            size_t len = strlen(command);
+            AppendPath(command, sizeof(command), &len, path);
+            fflush(stdout);
+            int ok = system(command) == 0 && ReadComment(path, text);
+            unlink(path);
+            if (!ok) ErrFatal("Could not edit comment");
+        }else{
+            EditTags(text, section);
+        }
+        if (!section && !*text) return FALSE;
+    }
+    if (section && (size_t)(section->Size-2) == strlen(text) &&
+        !memcmp(section->Data+2, text, strlen(text))) return FALSE;
+    SetImgCommentTo(text);
+    return TRUE;
+}
 
 //--------------------------------------------------------------------------
 // Rotate the image and its thumbnail
 //--------------------------------------------------------------------------
-static int DoAutoRotate(const char * FileName)
+static int DoAutoRotate(const char * FileName, char *Output)
 {
     if (ImageInfo.Orientation != 1){
         const char * Argument;
@@ -313,7 +370,7 @@ static int DoAutoRotate(const char * FileName)
         }
         sprintf(RotateCommand, "jpegtran -copy all -trim -%s -outfile &o &i", Argument);
         ApplyCommand = RotateCommand;
-        DoCommand(FileName, FALSE);
+        DoCommand(FileName, FALSE, Output);
         ApplyCommand = NULL;
 
         // Now rotate the thumbnail, if there is one.
@@ -383,8 +440,9 @@ static int RegenerateThumbnail(const char * FileName)
 
         //Reuse command buffer for thumbnail name
         snprintf(ThumbnailGenCommand, sizeof(ThumbnailGenCommand),"%s-t",FileName);
-        return ReplaceImgThumbnail(ThumbnailGenCommand);
-        unlink(ThumbnailGenCommand); // Erase temprary thumbnail file
+        int replaced = ReplaceImgThumbnail(ThumbnailGenCommand);
+        unlink(ThumbnailGenCommand);
+        return replaced;
     }else{
         ErrFatal("Unable to run imagemagick '"IMAGEMAGICK_PROGNAME"' command");
         return FALSE;
@@ -407,14 +465,13 @@ void FileTimeAsString(char * TimeStr)
 static void ProcessFile(const char * FileName)
 {
     int Modified = FALSE;
-    ReadMode_t ReadMode;
+    char Output[PATH_MAX+1] = "";
 
     if (strlen(FileName) >= PATH_MAX-1){
         // Protect against buffer overruns in strcpy / strcat's on filename
         ErrFatal("filename too long");
     }
 
-    ReadMode = READ_METADATA;
     CurrentFile = FileName;
     FilesMatched = 1;
 
@@ -449,7 +506,17 @@ static void ProcessFile(const char * FileName)
 
     strncpy(ImageInfo.FileName, FileName, PATH_MAX);
 
-    if (ApplyCommand || AutoRotate){
+    if (TransferFrom){
+        char Source[PATH_MAX+1];
+        RelativeName(Source, TransferFrom, FileName);
+        if (!ReadImgFile(Source, READ_METADATA) || ImageInfo.ImgTypeLoaded != IMG_TYPE_JPEG ||
+            !FindJpegSection(M_EXIF)){
+            ErrFatal("Expected a JPEG with Exif as the -te source");
+        }
+        DiscardAllJpegSectionsButExif();
+        if (!ReadJpegImage(FileName)) return;
+        Modified = TRUE;
+    }else if (ApplyCommand || AutoRotate || AutoResize){
         // Applying a command is special - the headers from the file have to be
         // pre-read, then the command executed, and then the image part of the file read.
 
@@ -468,33 +535,54 @@ static void ProcessFile(const char * FileName)
         DiscardAllJpegSectionsButExif();
 
         if (AutoRotate){
-            if (DoAutoRotate(FileName)){
+            if (DoAutoRotate(FileName, Output)){
                 Modified = TRUE;
             }
-        }else{
-            struct stat dummy;
-            DoCommand(FileName, Quiet ? FALSE : TRUE);
-
-            if (stat(FileName, &dummy)){
-                // The file is not there anymore. Perhaps the command
-                // was a delete or a move.  So we are all done.
+        }else if (AutoResize){
+            // Same size/quality thresholds as jhead 3.08, with a separate output.
+            unsigned longest = ImageInfo.Width > ImageInfo.Height ? ImageInfo.Width : ImageInfo.Height;
+            char resize[160];
+            if (longest >= 2250){
+                double scale = 1800.0 / longest;
+                if (scale < 0.4) scale = 0.4;
+                snprintf(resize, sizeof(resize), IMAGEMAGICK_PROGNAME
+                         " &i -resize %dx%d -quality 85 jpg:&o",
+                         (int)(ImageInfo.Width*scale+0.5), (int)(ImageInfo.Height*scale+0.5));
+            }else if (ImageInfo.JpgQualityGuess >= 93){
+                strcpy(resize, IMAGEMAGICK_PROGNAME " &i -quality 86 jpg:&o");
+            }else{
+                if (!Quiet) printf("Skipping resize of %s\n", FileName);
+                FilesProcessed++;
+                DiscardImgData();
                 return;
             }
+            ApplyCommand = resize;
+            DoCommand(FileName, !Quiet, Output);
+            ApplyCommand = NULL;
+            Modified = TRUE;
+        }else{
+            DoCommand(FileName, !Quiet, Output);
             Modified = TRUE;
         }
-        ReadMode = READ_IMAGE;   // Don't re-read exif section again on next read.
+        int ok = ReadJpegImage(*Output ? Output : FileName);
+        if (*Output) unlink(Output);
+        if (!ok) return;
+    }else{
+        if (!ReadImgFile(FileName, DoModify ? READ_ALL : READ_METADATA)) return;
     }
 
-    if (DoModify){
-        ReadMode |= READ_IMAGE;
-    }
-
-    if (!ReadImgFile(FileName, ReadMode)) return;
-
-    if (CheckFileSkip()){
+    // For an external command filter the input once, never its transformed output.
+    if (!ApplyCommand && !AutoRotate && !AutoResize && CheckFileSkip()){
         DiscardImgData();
         return;
     }
+    if ((DeleteUnknown || EditComment || CommentSaveName || AddTag || RemoveTag) &&
+        ImageInfo.ImgTypeLoaded != IMG_TYPE_JPEG){
+        fprintf(stderr, "Skipping '%s': -du, -ce, -cs, -ca and -cr require a JPEG\n", FileName);
+        DiscardImgData();
+        return;
+    }
+
     if (TrimExifTrailingZeroes){
         Modified |= TrimImgExifTrailingZeros();
     }
@@ -557,37 +645,29 @@ static void ProcessFile(const char * FileName)
         }
     }
 
-    if (CommentInsertfileName || CommentInsertLiteral){
-        //printf("Current comment:'%s'\n",ImageInfo.Comments);
-        
-        char Comment[MAX_COMMENT_SIZE+1];
-        int CommentSize;
+    if (CommentInsertfileName || CommentInsertLiteral || EditComment || AddTag || RemoveTag){
+        if (UpdateComment(FileName)) Modified = TRUE;
+    }
 
-        if (CommentInsertfileName){
-            // Read a new comment section from file.
-            char CommentFileName[PATH_MAX+1];
-            FILE * CommentFile;
-
-            // Make a relative name.
-            RelativeName(CommentFileName, CommentInsertfileName, FileName);
-
-            CommentFile = fopen(CommentFileName,"r");
-            if (CommentFile == NULL){
-                printf("Could not open '%s'\n",CommentFileName);
-            }else{
-                // Read it in.
-                // Replace the section.
-                CommentSize = fread(Comment, 1, MAX_COMMENT_SIZE, CommentFile);
-                fclose(CommentFile);
-                if (CommentSize < 0) CommentSize = 0;
-            }
-        }else if (CommentInsertLiteral){
-            strncpy(Comment, CommentInsertLiteral, MAX_COMMENT_SIZE);
-            CommentSize = strlen(Comment);
+    if (CommentSaveName){
+        ImgSect_t *section = FindJpegSection(M_COM);
+        if (section){
+            char path[PATH_MAX+1];
+            RelativeName(path, CommentSaveName, FileName);
+#ifdef _WIN32
+            char in[PATH_MAX], out[PATH_MAX];
+            if (!_fullpath(in, FileName, sizeof(in)) || !_fullpath(out, path, sizeof(out)) ||
+                !_stricmp(in, out)) ErrFatal("Invalid comment output path");
+#else
+            struct stat in, out;
+            if (!stat(FileName, &in) && !stat(path, &out) &&
+                in.st_dev == out.st_dev && in.st_ino == out.st_ino)
+                ErrFatal("Cannot overwrite input with comment");
+#endif
+            SaveComment(path, section);
+        }else if (!Quiet){
+            printf("File '%s' contains no comment section\n",FileName);
         }
-        SetImgCommentTo(Comment);
-        Modified = TRUE;
-
     }
 
     if (ClearRotation){
@@ -673,6 +753,7 @@ skip_unixtime:
     if (DeleteXmp){
         if (RemoveImgXmp()) Modified = TRUE;
     }
+    if (DeleteUnknown && RemoveMetadataJpegSections(TRUE)) Modified = TRUE;
     if (DeleteMetadata){
         if (RemoveMetadataImgSections()) Modified = TRUE;
     }
@@ -686,11 +767,9 @@ skip_unixtime:
         strcpy(BackupName, FileName);
         strcat(BackupName, ".t");
 
-        // Remove any .old file name that may pre-exist
-        unlink(BackupName);
-
-        // Rename the old file.
-        rename(FileName, BackupName);
+        // Never remove an unrelated file to make room for a backup.
+        if (access(BackupName, 0) == 0 || rename(FileName, BackupName) != 0)
+            ErrFatal("Cannot reserve backup file (.t). Original left in place.");
 
         // Write the new file.
         WriteImgFile(FileName);
@@ -741,7 +820,7 @@ skip_unixtime:
     // I use this feature to put images from multiple digicams in sequence.
 
     if (RenameToDate){
-        DoFileRenaming(FileName, strftime_args);
+        DoFileRenaming(FileName, strftime_args, RenameAssociatedFiles);
     }
     DiscardImgData();
     return;
@@ -751,132 +830,92 @@ badtime:
 }
 
 //--------------------------------------------------------------------------
-// complain about bad state of the command line.
+// Command-line reference
 //--------------------------------------------------------------------------
-static void Usage (void)
+static void Usage(void)
 {
-    printf("Jhead is a program for manipulating settings and thumbnails in Exif jpeg headers\n"
-           "used by most Digital Cameras.  v"JHEAD_VERSION" Matthias Wandel, Oct 5 2020.\n"
-           "http://www.sentex.net/~mwandel/jhead\n"
-           "\n");
-
-    printf("Usage: %s [options] files\n", progname);
-    printf("Where:\n"
-           " files       path/filenames with or without wildcards\n"
-
-           "[options] are:\n"
-           "\nGENERAL METADATA:\n"
-           "  -dc        Delete comment field (as left by some programs)\n"
-           "  -de        Strip Exif section (smaller JPEG file, but lose digicam info)\n"
-           "  -di        Delete Jpeg IPTC section (from Photoshop, or Picasa)\n"
-           "  -dx        Delete Jpeg XMP section\n"
-           "  -du        Delete Jpeg non image sections except for Exif and comment sections\n"
-           "  -purejpg   Strip all unnecessary data from jpeg (combines -dc -de and -du)\n"
-           "  -mkexif    Create new minimal exif section (overwrites pre-existing exif)\n"
-           "  -ci <name> Insert comment section from a file.\n"
-           "             scheme as used by the -st option\n"
-           "  -cl string Insert literal comment string\n"
-           "  -zt        Trim exif header trailing zeroes (Nikon 1 wastes 30k that way)\n"
-
-           "\nDATE / TIME MANIPULATION:\n"
-           "  -ft        Set file modification time to Exif time\n"
-           "  -dsft      Set Exif time to file modification time\n"
-           "  -n[format-string]\n"
-           "             Rename files according to date.  Uses exif date if present, file\n"
-           "             date otherwise.  If the optional format-string is not supplied,\n"
-           "             the format is mmdd-hhmmss.  If a format-string is given, it is\n"
-           "             is passed to the 'strftime' function for formatting\n"
-           "             %%d Day of month    %%H Hour (24-hour)\n"
-           "             %%m Month number    %%M Minute    %%S Second\n"
-           "             %%y Year (2 digit 00 - 99)        %%Y Year (4 digit 1980-2036)\n"
-           "             For more arguments, look up the 'strftime' function.\n"
-           "             In addition to strftime format codes:\n"
-           "             '%%f' as part of the string will include the original file name\n"
-           "             '%%i' will include a sequence number, starting from 1. You can\n"
-           "             You can specify '%%03i' for example to get leading zeros.\n"
-           "             This feature is useful for ordering files from multiple digicams to\n"
-           "             sequence of taking.\n"
-           "             The '.jpg' is automatically added to the end of the name.  If the\n"
-           "             destination name already exists, a letter or digit is added to \n"
-           "             the end of the name to make it unique.\n"
-           "             The new name may include a path as part of the name.  If this path\n"
-           "             does not exist, it will be created\n"
-           "  -ta<+|->h[:mm[:ss]]\n"
-           "             Adjust time by h:mm forwards or backwards.  Useful when having\n"
-           "             taken pictures with the wrong time set on the camera, such as when\n"
-           "             traveling across time zones or DST changes. Dates can be adjusted\n"
-           "             by offsetting by 24 hours or more.  For large date adjustments,\n"
-           "             use the -da option\n"
-           "  -da<date>-<date>\n"
-           "             Adjust date by large amounts.  This is used to fix photos from\n"
-           "             cameras where the date got set back to the default camera date\n"
-           "             by accident or battery removal.\n"
-           "             To deal with different months and years having different numbers of\n"
-           "             days, a simple date-month-year offset would result in unexpected\n"
-           "             results.  Instead, the difference is specified as desired date\n"
-           "             minus original date.  Date is specified as yyyy:mm:dd or as date\n"
-           "             and time in the format yyyy:mm:dd/hh:mm:ss\n"
-           "  -ts<time>  Set the Exif internal time to <time>.  <time> is in the format\n"
-           "             yyyy:mm:dd-hh:mm:ss\n"
-           "  -tf file   Set the exif time to the modification time from another file\n"
-           "  -ds<date>  Set the Exif internal date.  <date> is in the format YYYY:MM:DD\n"
-           "             or YYYY:MM or YYYY\n"
-
-           "\nTHUMBNAIL MANIPULATION:\n"
-           "  -dt        Remove exif integral thumbnails.  Typically trims 10k\n"
-           "  -st <name> Save Exif thumbnail, if there is one, in file <name>\n"
-           "             If output file name contains the substring \"&i\" then the\n"
-           "             image file name is substitute for the &i.  Note that quotes around\n"
-           "             the argument are required for the '&' to be passed to the program.\n"
-#ifndef _WIN32
-           "             An output name of '-' causes thumbnail to be written to stdout\n"
-#endif
-           "  -rt <name> Replace Exif thumbnail.  Can only be done with headers that\n"
-           "             already contain a thumbnail.\n"
-           "  -rgt[size] Regenerate exif thumbnail.  Only works if image already\n"
-           "             contains a thumbnail.  size specifies maximum height or width of\n"
-           "             thumbnail.  Relies on imagemagick '"IMAGEMAGICK_PROGNAME"' program to be on path\n"
-
-           "\nROTATION TAG MANIPULATION:\n"
-           "  -autorot   Invoke jpegtran to rotate images according to Exif orientation tag\n"
-           "             and clear Exif orientation tag\n"
-           "             Note: Windows users must get jpegtran for this to work\n"
-           "  -norot     Zero out the rotation tag.  This to avoid some browsers from\n"
-           "             rotating the image again after you rotated it but neglected to\n"
-           "             clear the rotation tag\n"
-
-           "\nOUTPUT VERBOSITY CONTROL:\n"
-           "  -h         help (this text)\n"
-           "  -v         even more verbose output\n"
-           "  -q         Quiet (no messages on success, like Unix)\n"
-           "  -V         Show jhead version\n"
-           "  -exifmap   Dump header bytes, annotate.  Pipe thru sort for better viewing\n"
-           "  -se        Suppress error messages relating to corrupt exif header structure\n"
-           "  -c         concise output\n"
-           "  -nofinfo   Hide file name, size and date\n"
-           "  -nofdate   Hide only the file date\n"
-
-           "\nFILE MATCHING AND SELECTION:\n"
-           "  -model model\n"
-           "             Only process files from digicam containing model substring in\n"
-           "             camera model description\n"
-           "  -exonly    Skip all files that don't have an exif header (skip all jpegs that\n"
-           "             were not created by digicam)\n"
+    printf("jhead " JHEAD_VERSION "  |  JPEG, PNG and WebP metadata\n"
+           "Based on jhead by Matthias Wandel  https://github.com/iMiKED/jhead\n\n"
+           "Usage: %s [options] files...\n", progname);
+    puts("With no options, display metadata. Editing options change files in place.\n"
+         "Put options before file names. Quote patterns containing &i or &o.\n"
+         "\nMETADATA\n"
+         "  -te FILE    Copy Exif, comment, IPTC and XMP from a JPEG to JPEGs\n"
+         "  -dc         Delete the image comment\n"
+         "  -de         Delete Exif\n"
+         "  -di         Delete IPTC (JPEG)\n"
+         "  -dx         Delete XMP (JPEG, WebP)\n"
+         "  -du         Remove unknown JPEG sections, keeping Exif, comment, IPTC, XMP\n"
+         "  -pure       Strip metadata, including color profiles (alias -purejpg)\n"
+         "  -mkexif     Replace Exif with a minimal header and timestamp\n"
+         "  -zt         Trim trailing zero padding in Exif\n"
+         "\nCOMMENTS\n"
+         "  -ce         Edit a JPEG comment using EDITOR (default: "
 #ifdef _WIN32
-           "  -r         No longer supported.  Use the ** wildcard to recurse directories\n"
-           "             with instead.\n"
-           "             examples:\n"
-           "                 jhead **/*.jpg\n"
-           "                 jhead \"c:\\my photos\\**\\*.jpg\"\n"
+         "notepad)\n"
+#else
+         "vi)\n"
 #endif
-           );
-
-    exit(EXIT_FAILURE);
+         "  -cs FILE    Save a JPEG comment to a file\n"
+         "  -ci FILE    Read a text comment from a file\n"
+         "  -cl TEXT    Set a literal comment\n"
+         "  -ca K=V     Add or replace a JPEG comment tag\n"
+         "  -cr KEY     Remove a JPEG comment tag\n"
+         "              -te, -cs, -ci, -st and -rt replace &i with the input name.\n"
+         "\nDATE, TIME AND FILE NAMES\n"
+         "  -ft         Set file modification time from Exif\n"
+         "  -dsft       Set Exif time from file modification time\n"
+         "  -tf FILE    Set Exif time from another file's modification time\n"
+         "  -tsYYYY:MM:DD-hh:mm:ss   Set Exif date and time\n"
+         "  -dsYYYY[:MM[:DD]]        Set all or part of the Exif date\n"
+         "  -ta+H[:MM[:SS]]          Shift Exif time forward, e.g. -ta+2:30\n"
+         "  -ta-H[:MM[:SS]]          Shift Exif time back, e.g. -ta-1:00\n"
+         "  -daNEW-OLD  Shift by the difference of YYYY:MM:DD[/hh:mm:ss] dates\n"
+         "  -n[FORMAT]  Rename using Exif time or file time (default %m%d-%H%M%S).\n"
+         "              Use strftime codes, %f for the stem and %03i for numbering.\n"
+         "              Example: -n%Y/%Y%m%d-%H%M%S-%f creates a directory per year.\n"
+         "              Extension follows the format (.jpg, .png, .webp). -nf also works."
+#ifdef _WIN32
+         "\n  -a          With -n, rename same-stem companion files too (Windows)"
+#endif
+    );
+    puts("\nTHUMBNAILS AND ORIENTATION\n"
+         "  -dt         Remove embedded thumbnail\n"
+         "  -st FILE    Save thumbnail"
+#ifndef _WIN32
+         " (use - for stdout)"
+#endif
+         "\n  -rt FILE    Replace existing Exif thumbnail\n"
+         "  -rgt[SIZE]  Regenerate thumbnail using " IMAGEMAGICK_PROGNAME " (default 160, max 400)\n"
+         "  -autorot    Rotate JPEG and thumbnail using jpegtran, then reset orientation\n"
+         "  -norot      Reset Exif orientation without rotating pixels\n"
+         "\nSELECTION AND EXTERNAL COMMANDS\n"
+         "  -model TEXT Only process camera models containing TEXT\n"
+         "  -exonly     Only process files containing Exif\n"
+         "  -quality N  Only process JPEGs with estimated quality at least N (0-100)\n"
+         "  -proc N     Select JPEG process: 0 baseline, 1 extended, 2 progressive\n"
+         "  -orp        Only process portrait or square images\n"
+         "  -orl        Only process landscape or square images\n"
+         "  -cmd CMD    Run a trusted shell command on each JPEG and restore metadata.\n"
+         "              &i is the input, &o an optional temporary JPEG output.\n"
+         "              Without &o the command must edit the input in place.\n"
+         "  -ar         Resize or recompress JPEGs using " IMAGEMAGICK_PROGNAME " (target 1800 px)\n"
+         "\nOUTPUT\n"
+         "  -nofinfo    Hide file name, size and date in the normal report\n"
+         "  -nofdate    Hide only the file date, keeping name and size\n"
+         "  -c          Print one line per image\n"
+         "  -v          Print detailed metadata\n"
+         "  -q          Suppress routine success messages\n"
+         "  -se         Suppress warnings about malformed metadata\n"
+         "  -exifmap    Dump annotated Exif bytes\n"
+         "  -V          Print version\n"
+         "  -h, --help  Show this help"
+#ifdef _WIN32
+         "\n\nUse ** for recursive matching, e.g. jhead \"photos\\**\\*.jpg\"."
+#endif
+    );
 }
 
-
-//--------------------------------------------------------------------------
-// Parse specified date or date+time from command line.
 //--------------------------------------------------------------------------
 static time_t ParseCmdDate(char * DateSpecified)
 {
@@ -922,7 +961,28 @@ int main (int argc, char **argv)
         if (arg[0] != '-') break; // Filenames from here on.
 
         // General metadata options:
-        if (!strcmp(arg,"-dc")){
+        if (!strcmp(arg,"-te")){
+            TransferFrom = argv[++argn];
+            DoModify |= MODIFY_JPEG;
+        }else if (!strcmp(arg,"-du")){
+            DeleteUnknown = TRUE;
+            DoModify |= MODIFY_JPEG;
+        }else if (!strcmp(arg,"-ce")){
+            EditComment = TRUE;
+            DoModify |= MODIFY_JPEG;
+        }else if (!strcmp(arg,"-cs")){
+            CommentSaveName = argv[++argn];
+            DoModify |= READ_JPEG;
+        }else if (!strcmp(arg,"-ca")){
+            AddTag = argv[++argn];
+            DoModify |= MODIFY_JPEG;
+        }else if (!strcmp(arg,"-cr")){
+            RemoveTag = argv[++argn];
+            DoModify |= MODIFY_JPEG;
+        }else if (!strcmp(arg,"-ar")){
+            AutoResize = TRUE;
+            DoModify |= MODIFY_JPEG;
+        }else if (!strcmp(arg,"-dc")){
             DeleteComments = TRUE;
             DoModify |= MODIFY_JPEG;
         }else if (!strcmp(arg,"-de")){
@@ -952,6 +1012,7 @@ int main (int argc, char **argv)
     // Output verbosity control
         }else if (!strcmp(arg,"-h") || !strcmp(arg,"--help")){
             Usage();
+            return EXIT_SUCCESS;
         }else if (!strcmp(arg,"-v")){
             ShowTags = TRUE;
         }else if (!strcmp(arg,"-q")){
@@ -984,8 +1045,8 @@ int main (int argc, char **argv)
         }else if (!memcmp(arg,"-rgt", 4)){
             RegenThumbnail = 160;
             sscanf(arg+4, "%d", &RegenThumbnail);
-            if (RegenThumbnail > 400){
-                ErrFatal("Specified thumbnail geometry too big!");
+            if (RegenThumbnail < 1 || RegenThumbnail > 400){
+                ErrFatal("Thumbnail size must be 1 to 400");
             }
             DoModify |= MODIFY_JPEG;
 
@@ -998,6 +1059,12 @@ int main (int argc, char **argv)
             DoModify |= MODIFY_JPEG;
 
     // Date/Time manipulation options
+        }else if (!strcmp(arg,"-noinfo")){
+            ErrFatal("Unknown option -noinfo. Use -nofinfo to hide file information.");
+#ifdef _WIN32
+        }else if (!strcmp(arg,"-a")){
+            RenameAssociatedFiles = TRUE;
+#endif
         }else if (!memcmp(arg,"-n",2)){
             RenameToDate = 1;
             DoModify |= READ_JPEG; // Rename doesn't modify file, so count as read action.
@@ -1105,8 +1172,27 @@ int main (int argc, char **argv)
             DoModify |= MODIFY_JPEG;
 
     // File matching and selection
+        }else if (!strcmp(arg,"-orp")){
+            PortraitOnly = 1;
+        }else if (!strcmp(arg,"-orl")){
+            PortraitOnly = -1;
+        }else if (!strcmp(arg,"-quality") || !strcmp(arg,"-proc")){
+            int quality = !strcmp(arg,"-quality");
+            char *end;
+            long value;
+            if (++argn >= argc) ErrFatal("Missing filter value");
+            value = strtol(argv[argn], &end, 10);
+            if (end == argv[argn] || *end || value < 0 || value > (quality ? 100 : 2)){
+                ErrFatal(quality ? "-quality requires 0 to 100" : "-proc requires 0, 1 or 2");
+            }
+            if (quality) FilterQuality = (int)value;
+            else ProcessOnly = (int)value;
+        }else if (!strcmp(arg,"-cmd")){
+            if (++argn >= argc || !*argv[argn]) ErrFatal("Missing command");
+            ApplyCommand = argv[argn];
+            DoModify |= MODIFY_JPEG;
         }else if (!strcmp(arg,"-model")){
-            if (argn+1 >= argc) Usage(); // No extra argument.
+            if (argn+1 >= argc) ErrFatal("Missing model");
             FilterModel = argv[++argn];
         }else if (!strcmp(arg,"-exonly")){
             ExifOnly = 1;
@@ -1124,6 +1210,17 @@ int main (int argc, char **argv)
     if (argn == argc){
         ErrFatal("No files to process.  Use -h for help");
     }
+
+    if (RenameAssociatedFiles && !RenameToDate) ErrFatal("Use -a with -n");
+    if ((AddTag || RemoveTag) && (EditComment || CommentInsertfileName || CommentInsertLiteral))
+        ErrFatal("Cannot combine -ca or -cr with -ce, -ci or -cl");
+    if (AutoResize && (TransferFrom || AutoRotate || ApplyCommand))
+        ErrFatal("Cannot combine -ar with -te, -autorot or -cmd");
+    if (EditComment && (CommentSaveName || CommentInsertfileName || CommentInsertLiteral))
+        ErrFatal("Cannot combine -ce with -cs, -ci or -cl");
+    if (TransferFrom && (FilterModel || ApplyCommand || AutoRotate))
+        ErrFatal("Cannot combine -te with -model, -cmd or -autorot");
+    if (ApplyCommand && AutoRotate) ErrFatal("Cannot combine -cmd with -autorot");
 
     if (ThumbSaveName != NULL && strcmp(ThumbSaveName, "&i") == 0){
         printf("Error: By specifying \"&i\" for the thumbail name, your original file\n"

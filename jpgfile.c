@@ -386,7 +386,7 @@ uchar * ChangeJpegExifSectionLength(int NewLength)
     unsigned TotalSize = NewLength + 8;
     s = &JpgSections[FirstExifIndex];
 
-    if (TotalSize > s->Size) {
+    if (TotalSize > (unsigned)s->Size) {
         // Grow the buffer
         uchar * NewData = (uchar *)realloc(s->Data, TotalSize);
         if (NewData == NULL) ErrFatal("Out of memory reallocating Exif section");
@@ -527,7 +527,9 @@ void WriteJpegFile(const char * FileName)
     // Write the remaining image data.
     fwrite(JpgSections[a].Data, JpgSections[a].Size, 1, outfile);
 
-    fclose(outfile);
+    int failed = ferror(outfile);
+    if (fclose(outfile) != 0 || failed)
+        ErrFatal("JPEG write failed. Original retained with .t suffix.");
 }
 
 
@@ -570,14 +572,19 @@ int RemoveJpegSectionByType(int SectionType)
 }
 
 //--------------------------------------------------------------------------
-// Remove sections not part of image and not exif or comment sections.
+// -du retains the four known metadata sections. -pure strips those too.
 //--------------------------------------------------------------------------
-int RemoveMetadataJpegSections(void)
+int RemoveMetadataJpegSections(int KeepKnown)
 {
     int a;
     int Modified = FALSE;
     for (a=0;a<JpgSectionsRead-1;){
-        switch(JpgSections[a].Type){
+        int type = JpgSections[a].Type;
+        if (KeepKnown && (type == M_EXIF || type == M_COM || type == M_XMP || type == M_IPTC)){
+            a++;
+            continue;
+        }
+        switch(type){
             case  M_SOF0:
             case  M_SOF1:
             case  M_SOF2:
@@ -717,6 +724,7 @@ void SetJpegCommentTo(char * NewCommentStr)
     size = CommentSize+2;
     CommentSec->Size = size;
     CommentSec->Data = malloc(size);
+    if (!CommentSec->Data) ErrFatal("Could not allocate JPEG comment");
     CommentSec->Data[0] = (uchar)(size >> 8);
     CommentSec->Data[1] = (uchar)(size);
     memcpy((CommentSec->Data)+2, NewCommentStr, CommentSize);

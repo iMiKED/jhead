@@ -48,7 +48,7 @@ void ProcessImgComment (const uchar * Data, int length)
 int ReadImgFile(const char * FileName, ReadMode_t ReadMode) {
     unsigned char Sig[12];
     FILE * f = fopen(FileName, "rb");
-    int retval;
+    int retval = FALSE;
 
     if (!f) {
         fprintf(stderr, "can't open '%s'\n", FileName);
@@ -93,12 +93,13 @@ void WriteImgFile(const char * FileName) {
 int RemoveMetadataImgSections(void)
 {
     if (ImageInfo.ImgTypeLoaded == IMG_TYPE_JPEG){
-        return RemoveMetadataJpegSections();
+        return RemoveMetadataJpegSections(FALSE);
     }else if (ImageInfo.ImgTypeLoaded == IMG_TYPE_PNG){
         return RemoveMetadataPngSections();
     }else if (ImageInfo.ImgTypeLoaded == IMG_TYPE_WEBP){
         return RemoveMetadataWebpSections();
     }
+    return FALSE;
 }
 
 //--------------------------------------------------------------------------
@@ -372,10 +373,46 @@ int SaveImgThumbnail(char * ThumbFileName)
 }
 
 //--------------------------------------------------------------------------
+// Windows -a: rename siblings with exactly the same stem, retaining their
+// extensions and the collision suffix chosen for the primary image.
+#ifdef _WIN32
+#include <io.h>
+static void RenameAssociated(const char * Old, const char * New)
+{
+    const char *base = strrchr(Old, SLASH);
+    const char *dot, *suffix = strrchr(New, '.');
+    char pattern[PATH_MAX+3], from[PATH_MAX*2+4], to[PATH_MAX*3+16];
+    struct _finddata_t entry;
+    intptr_t handle;
+    base = base ? base+1 : Old;
+    dot = strrchr(base, '.');
+    if (!dot || dot == base || !suffix) return;
+    snprintf(pattern, sizeof(pattern), "%.*s.*", (int)(dot-Old), Old);
+    handle = _findfirst(pattern, &entry);
+    if (handle == -1) return;
+    do {
+        const char *ext = strrchr(entry.name, '.');
+        if ((entry.attrib & _A_SUBDIR) || !ext || ext-entry.name != dot-base ||
+            _strnicmp(base, entry.name, dot-base) != 0) continue;
+        snprintf(from, sizeof(from), "%.*s%s", (int)(base-Old), Old, entry.name);
+        snprintf(to, sizeof(to), "%.*s%s", (int)(suffix-New), New, ext);
+        if (!_stricmp(from, New) || !_stricmp(from, to)) continue;
+        // The Windows CRT refuses to replace an existing destination.
+        if (rename(from, to) != 0) {
+            fprintf(stderr, "Cannot rename '%s' to '%s': %s\n", from, to, strerror(errno));
+        } else {
+            printf("%s --> %s\n", from, to);
+        }
+    } while (_findnext(handle, &entry) == 0);
+    _findclose(handle);
+}
+#endif
+
+//--------------------------------------------------------------------------
 // Handle renaming of files by date.
 //--------------------------------------------------------------------------
 static int RenameSequence = 0;
-void DoFileRenaming(const char * FileName, char * strftime_args)
+void DoFileRenaming(const char * FileName, char * strftime_args, int Associated)
 {
     int PrefixPart = 0; // Where the actual filename starts.
     int ExtensionPart;  // Where the file extension starts.
@@ -507,6 +544,9 @@ void DoFileRenaming(const char * FileName, char * strftime_args)
             // This name does not pre-exist.
             if (rename(FileName, NewName) == 0){
                 printf("%s --> %s\n",FileName, NewName);
+#ifdef _WIN32
+                if (Associated) RenameAssociated(FileName, NewName);
+#endif
             }else{
                 printf("Error: Couldn't rename '%s' to '%s'\n",FileName, NewName);
             }

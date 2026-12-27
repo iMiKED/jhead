@@ -241,7 +241,7 @@ ImgSect_t * FindImgSection(int SectionType);
 ImgSect_t * CreateImgSection(int SectionType, unsigned char * Data, int size);
 void ProcessImgComment (const uchar * Data, int length);
 int TrimImgExifTrailingZeros(void);
-void DoFileRenaming(const char * FileName, char * strftime_args);
+void DoFileRenaming(const char * FileName, char * strftime_args, int Associated);
 
 // Jpeg handling functions
 int  ReadJpegFile(FILE * f, ReadMode_t ReadMode);
@@ -250,7 +250,7 @@ void ResetJpegFile(void);
 void DiscardAllJpegSectionsButExif(void);
 void DiscardJpegData(void);
 int RemoveJpegSectionByType(int SectionType);
-int RemoveMetadataJpegSections(void);
+int RemoveMetadataJpegSections(int KeepKnown);
 int SaveJpegThumbnail(char * ThumbFileName);
 void SetJpegCommentTo(char * NewComment);
 void CreateMinimalJpegExif(void);

@@ -1059,8 +1059,6 @@ int main (int argc, char **argv)
             DoModify |= MODIFY_JPEG;
 
     // Date/Time manipulation options
-        }else if (!strcmp(arg,"-noinfo")){
-            ErrFatal("Unknown option -noinfo. Use -nofinfo to hide file information.");
 #ifdef _WIN32
         }else if (!strcmp(arg,"-a")){
             RenameAssociatedFiles = TRUE;

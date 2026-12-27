@@ -59,8 +59,6 @@ class Compatibility(unittest.TestCase):
                 for flags in [("-nofinfo",), ("-nofdate", "-nofinfo"), ("-nofinfo", "-nofdate")]:
                     self.assertEqual(self.invoke(*flags, name).splitlines(), full[3:])
                 self.assertEqual(src.read_bytes(), path.read_bytes())
-        self.invoke("-noinfo", self.photo.name, ok=False)
-        self.assertTrue(self.photo.exists())
 
     def test_png_webp_metadata(self):
         for src in (TESTS / "pngfiles/from_photo.png", TESTS / "webpfiles/from_iphone.webp"):

@@ -1,12 +1,35 @@
-JHEAD is a simple command line tool for displaying and some manipulation
-of EXIF header data embedded in Jpeg images from digital cameras.
+jhead 3.3.1 (iMiKED fork)
+========================
 
-Jhead is part of the online repository of many linux distribution, 
-you can install the package using "apt install jhead"
+Command-line metadata tools for JPEG, PNG and WebP.
+Upstream: https://github.com/Matthias-Wandel/jhead (3.3, 5007491)
+Fork and binaries: https://github.com/iMiKED/jhead/releases
 
-For command line options, please see usage.html
+Run jhead -h for all options. Use jhead.exe on Windows and ./jhead on Unix.
+Check which copy you are using with -V. Edit operations change files in place.
 
-Some notes:
+    jhead -nofinfo photo.jpg       Show metadata without file name, size or date
+    jhead -nofdate photo.jpg       Hide only the file date
+    jhead -quality 80 -orl *.jpg   Select high-quality landscape or square JPEGs
+    jhead -cs "&i.txt" *.jpg       Export JPEG comments to individual files
+
+This fork restores JPEG header transfer (-te), unknown section removal (-du),
+comment editing and export (-ce, -cs), JPEG filters (-quality, -proc, -orp,
+-orl), external commands (-cmd) and companion file renaming (-a on Windows).
+It also includes the older -ca, -cr and -ar shortcuts. See usage.html for details.
+
+Use trusted commands with -cmd and EDITOR. For -autorot, install jpegtran.
+For -rgt and -ar, install ImageMagick (magick on Windows, convert on Unix).
+The command-line tool itself does not require either package for metadata edits.
+
+Build with make on Linux/macOS or make.bat in a Visual Studio Developer Prompt.
+To run the compatibility suite with Python 3, use
+    python tests/compatibility.py jhead.exe
+or
+    python3 tests/compatibility.py ./jhead
+
+Original notes by Matthias Wandel
+--------------------------------
 
     When I first wrote Jhead back in 1999, there wasn't much software around
     for looking inside Exif headers, so I wrote jhead for that task.  Since
@@ -22,9 +45,6 @@ Some notes:
     If jhead doesn't have a feature you want, look for "exiv2" or "exiftool".
     Exiftool has any feature you could imagine, but it's also 100x bigger and
     much slower (perl inside).  exiv2 is much faster and not quite as big.
-
-    If you find that it dies on a certain jpeg file, send it to me, and I
-    will look at it.
 
 
 Compiling:

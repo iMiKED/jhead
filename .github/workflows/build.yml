@@ -44,6 +44,7 @@ jobs:
       - name: Build, test and package Unix
         if: runner.os != 'Windows'
         run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then export MACOSX_DEPLOYMENT_TARGET=11.0; fi
           make CFLAGS="-O2"
           file ./jhead
           python3 tests/compatibility.py ./jhead

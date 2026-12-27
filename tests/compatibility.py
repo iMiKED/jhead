@@ -62,6 +62,19 @@ class Compatibility(unittest.TestCase):
         self.invoke("-noinfo", self.photo.name, ok=False)
         self.assertTrue(self.photo.exists())
 
+    def test_png_webp_metadata(self):
+        for src in (TESTS / "pngfiles/from_photo.png", TESTS / "webpfiles/from_iphone.webp"):
+            shutil.copyfile(src, self.folder / src.name)
+            before = self.invoke("-nofinfo", src.name)
+            self.assertIn(b"iPhone 13 mini", before)
+            self.invoke("-ta+1:00", src.name)
+            self.assertNotEqual(before, self.invoke("-nofinfo", src.name))
+            self.invoke("-pure", src.name)
+            cleaned = self.invoke("-nofinfo", src.name)
+            self.assertNotIn(b"Camera model", cleaned)
+            self.assertNotIn(b"Date/Time", cleaned)
+            self.assertIn(b"Resolution", cleaned)
+
     def test_selection(self):
         shutil.copyfile(PHOTOS / "S40.jpg", self.folder / "portrait.jpg")
         for flags, first, second in [(("-quality", "51"), False, True),

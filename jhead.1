@@ -1,6 +1,6 @@
-.TH JHEAD 1 "Apil 2026" "jhead 3.3"
+.TH JHEAD 1 "December 2026" "jhead 3.3.1 (iMiKED)"
 .SH NAME
-jhead \- Digicam JPEG Exif header manipulation tool
+jhead \- JPEG, PNG and WebP metadata tool
 .SH SYNOPSIS
 .B jhead
 [
@@ -24,12 +24,39 @@ can also be used to manipulate some aspects of the Exif header in Jpegs
 and also in PNG and Webp files, if present.
 this includes changing the internal timestamps, removing the thumbnail.
 .PP
-Jheaed is designed to be simple and fast.  For more sophisticated manipulation
+Jhead is designed to be simple and fast.  For more sophisticated manipulation
 of images, try the much larger exiv2 program, or the large and slow Exiftool
 program.
 
 .SH GENERAL METADATA OPTIONS
 
+.TP
+.B \-te FILE
+Copy the Exif header, comment, IPTC and XMP from FILE to each JPEG. The
+source must be a JPEG with Exif. Use &i in FILE for the input name.
+.TP
+.B \-du
+Remove unknown JPEG sections, retaining Exif, comment, IPTC and XMP.
+.TP
+.B \-ce
+Edit the JPEG comment using EDITOR (defaults to notepad on Windows or vi on
+Unix).
+.TP
+.B \-cs FILE
+Save the JPEG comment to FILE. Use "&i.txt" for one file per input.
+.TP
+.B \-ci FILE
+Read a text comment from FILE. The name may contain &i.
+.TP
+.B \-ca KEY=VALUE
+Add or replace a JPEG comment line with this key. Other lines are preserved.
+.TP
+.B \-cr KEY
+Remove JPEG comment lines with this key.
+.TP
+.B \-a
+On Windows, rename files with the same stem when using \-n. Keep their
+original extensions.
 .TP
 .B \-dc
 Delete comment field from the JPEG header.  Note that this does not manipulate
@@ -39,15 +66,14 @@ comments embedded in the Exif header.
 Delete the Exif header entirely.  Leaves other metadata sections intact.
 .TP
 .B \-di
-Delete the IPTC section, if present.  Leaves other metadata sections intact.
+Delete the JPEG IPTC section, if present.  Leaves other metadata sections intact.
 .TP
 .B \-dx
-Delete the XMP section, if present.  Leaves other metadata sections intact.
+Delete the JPEG or WebP XMP section, if present.  Leaves other metadata sections intact.
 .TP
 .B \-pure \-purejpg
-Delete all JPEG sections that aren't necessary for rendering the image.
-Strips any metadata that various applications may have left in the
-image.
+Strip metadata from JPEG, PNG or WebP, including color profiles and
+ancillary PNG chunks such as transparency.
 .TP
 .B \-mkexif
 Creates minimal Exif header. Exif header contains date/time, and empty
@@ -246,7 +272,7 @@ camera)
 .BI \-\^rgt[size]
 Regenerate Exif thumbnail.  'size' specifies maximum height or width of
 thumbnail.  Relies on the ImageMagick 'magick'(on Windows) or 
-'convert'(on Linux) program to regenerate
+'convert' (on Linux and macOS) program to regenerate
 the thumbnail.  This only works if the image already contains a
 thumbnail.
 
@@ -278,6 +304,13 @@ use \-norot with \-rgt to clear this out.
 
 .SH OUTPUT VERBOSITY CONTROL
 .TP
+.B \-nofinfo
+Hide file name, size and file date in the normal report. The Exif timestamp
+remains visible.
+.TP
+.B \-nofdate
+Hide only the file date, keeping name and size.
+.TP
 .B \-h
 Displays summary of command line options.
 .TP
@@ -291,7 +324,8 @@ something doesn't give me feedback for 20 seconds, I assume its crashed.
 No output on success, more like Unix programs.
 .TP
 .B \-V
-Print version info and compilation date.
+Print version information.
+.TP
 .B \-exifmap
 Show a map of the bytes in the exif header. Useful when analyzing
 strange exif headers, not of much use to non software developers.
@@ -307,6 +341,31 @@ into spreadsheets.
 
 .SH FILE MATCHING OPTIONS
 .TP
+.B \-quality N
+Select JPEGs whose estimated quality is at least N (0 to 100).
+.TP
+.B \-proc N
+Select baseline (0), extended sequential (1) or progressive (2) JPEGs.
+.TP
+.B \-orp
+Select portrait and square images using stored pixel dimensions.
+.TP
+.B \-orl
+Select landscape and square images using stored pixel dimensions.
+.TP
+.B \-cmd COMMAND
+Run a trusted shell command on each selected JPEG and restore its Exif,
+comment, IPTC and XMP. Use &i for the input and optionally &o for a separate
+output. Each path is quoted automatically. Without &o, the command must edit
+the input in place. Example: jhead \-cmd "jpegtran \-progressive \-outfile &o
+&i" *.jpg
+.TP
+.B \-ar
+Use ImageMagick to resize JPEGs with a long side of at least 2250 pixels
+towards 1800 pixels at quality 85, keeping at least 40% of each dimension.
+Recompress smaller JPEGs at quality 86 only if estimated quality is at least
+93.
+.TP
 .B \-model
 Restricts processing of files to those whose camera model, as indicated
 by the Exif image information, contains the substring specified in the
@@ -314,9 +373,6 @@ argument after '\-model'.  For example, the following command will list
 only images that are from an S100 camera:
 
 .I jhead \-model S100 *.jpg
-
-restrict my JPEG reprocessing to those images that
-came from my Canon S100 digicam, (see the \-cmd option).
 
 I use this option mostly if I have a collection of photos from different
 cameras and need to adjust the time of just one of these cameras as it
